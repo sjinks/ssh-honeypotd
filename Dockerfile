@@ -4,7 +4,7 @@ FROM --platform=${BUILDPLATFORM} alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4
 ARG TARGETPLATFORM
 COPY --from=xx / /
 RUN \
-    apk add --no-cache clang llvm lld make openssh-keygen libcap-setcap pkgconf && \
+    apk add --no-cache clang llvm lld make libcap-setcap pkgconf && \
     xx-apk add --no-cache gcc musl-dev libssh-dev
 
 FROM --platform=${BUILDPLATFORM} build-base AS build-dynamic
@@ -13,7 +13,7 @@ WORKDIR /src/ssh-honeypotd
 COPY . .
 RUN \
     xx-clang --setup-target-triple && \
-    make PKGCONFIG="$(xx-clang --print-prog-name=pkg-config)" CFLAGS="-Os -g0" CC="xx-clang" all keys && \
+    make PKGCONFIG="$(xx-clang --print-prog-name=pkg-config)" CFLAGS="-Os -g0" CC="xx-clang" all && \
     $(xx-info triple)-strip ssh-honeypotd && \
     setcap cap_net_bind_service=ep ssh-honeypotd
 
@@ -34,11 +34,10 @@ FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e2
 COPY --from=release-dynamic-base /target/lib /lib
 COPY --from=release-dynamic-base /target/usr/lib /usr/lib
 COPY --from=build-dynamic /src/ssh-honeypotd/ssh-honeypotd /usr/bin/ssh-honeypotd
-COPY --from=build-dynamic /src/ssh-honeypotd/keys/ /etc/ssh-honeypotd/
 COPY entrypoint.sh /entrypoint.sh
 EXPOSE 22
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["-k", "/etc/ssh-honeypotd/ssh_host_rsa_key", "-k", "/etc/ssh-honeypotd/ssh_host_ecdsa_key", "-k", "/etc/ssh-honeypotd/ssh_host_ed25519_key", "-f", "-x"]
+CMD ["-f", "-x"]
 
 
 FROM --platform=${BUILDPLATFORM} build-base AS build-static
@@ -90,14 +89,12 @@ RUN \
         CPPFLAGS="-DMINIMALISTIC_BUILD -DLIBSSH_STATIC=1" \
         LIBFLAGS="$($(xx-clang --print-prog-name=pkg-config) --libs --static libssh openssl zlib)" \
         LDFLAGS="-static" \
-        all keys && \
+        all && \
     $(xx-info triple)-strip ssh-honeypotd && \
     setcap cap_net_bind_service=ep ssh-honeypotd
 
 FROM scratch AS release-static
 COPY --from=build-static /src/ssh-honeypotd/ssh-honeypotd /ssh-honeypotd
-COPY --from=build-static --chown=10000:10000 /src/ssh-honeypotd/keys/ /
 EXPOSE 22
 USER 10000:10000
 ENTRYPOINT [ "/ssh-honeypotd" ]
-CMD [ "-k", "/ssh_host_rsa_key", "-k", "/ssh_host_ecdsa_key", "-k", "/ssh_host_ed25519_key" ]
