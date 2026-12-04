@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <libssh/libssh.h>
@@ -52,7 +53,7 @@ static int auth_password(ssh_session session, const char* user, const char* pass
 	return SSH_AUTH_DENIED;
 }
 
-static void handle_session(struct connection_info_t* conn)
+static void handle_session(struct connection_info_t* conn, struct ssh_server_callbacks_struct* server_cb)
 {
 	conn->event = ssh_event_new();
 	if (!conn->event) {
@@ -60,14 +61,13 @@ static void handle_session(struct connection_info_t* conn)
 		return;
 	}
 
-	struct ssh_server_callbacks_struct server_cb;
-	memset(&server_cb, 0, sizeof(server_cb));
-	ssh_callbacks_init(&server_cb);
-	server_cb.userdata               = conn;
-	server_cb.auth_password_function = auth_password;
+	memset(server_cb, 0, sizeof(*server_cb));
+	ssh_callbacks_init(server_cb);
+	server_cb->userdata               = conn;
+	server_cb->auth_password_function = auth_password;
 
 	ssh_set_auth_methods(conn->session, SSH_AUTH_METHOD_PASSWORD);
-	ssh_set_server_callbacks(conn->session, &server_cb);
+	ssh_set_server_callbacks(conn->session, server_cb);
 
 	if (SSH_OK != ssh_handle_key_exchange(conn->session)) {
 		my_log(
@@ -84,7 +84,7 @@ static void handle_session(struct connection_info_t* conn)
 	}
 
 	ssh_event_add_session(conn->event, conn->session);
-	while (!globals.terminate && ssh_event_dopoll(conn->event, 100) != SSH_ERROR) {
+	while (ssh_is_connected(conn->session) && ssh_event_dopoll(conn->event, 100) != SSH_ERROR) {
 		;
 	}
 }
@@ -92,6 +92,7 @@ static void handle_session(struct connection_info_t* conn)
 void* worker(void* arg)
 {
 	struct sockaddr_storage addr;
+	struct ssh_server_callbacks_struct server_cb;
 	struct connection_info_t* conn = (struct connection_info_t*)arg;
 
 	socket_t sock = ssh_get_fd(conn->session);
@@ -105,7 +106,7 @@ void* worker(void* arg)
 		get_ip_port(&addr, conn->my_ipstr, &conn->my_port);
 	}
 
-	handle_session(conn);
+	handle_session(conn, &server_cb);
 	finalize_connection(conn);
 	return 0;
 }
@@ -113,9 +114,14 @@ void* worker(void* arg)
 void finalize_connection(struct connection_info_t* conn)
 {
 	ssh_session session = conn->session;
+	int started = conn->started;
+
+	if (conn->event) {
+		ssh_event_free(conn->event);
+	}
 
 	pthread_mutex_lock(&globals.mutex);
-	{
+	if (!conn->started) {
 		if (conn->prev) {
 			conn->prev->next = conn->next;
 		}
@@ -132,15 +138,20 @@ void finalize_connection(struct connection_info_t* conn)
 			globals.head = conn->next;
 		}
 
-		--globals.n_threads;
 	}
+	shutdown(conn->socket, SHUT_RDWR);
+	close(conn->socket);
+	conn->socket = -1;
 	pthread_mutex_unlock(&globals.mutex);
-
-	if (conn->event) {
-		ssh_event_free(conn->event);
-	}
 
 	ssh_disconnect(session);
 	ssh_free(session);
-	free(conn);
+
+	pthread_mutex_lock(&globals.mutex);
+	--globals.n_threads;
+	conn->finished = 1;
+	pthread_mutex_unlock(&globals.mutex);
+	if (!started) {
+		free(conn);
+	}
 }

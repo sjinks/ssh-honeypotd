@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <libssh/server.h>
 #include <unistd.h>
+#include <poll.h>
+#include <signal.h>
 #include "globals.h"
 #include "log.h"
 #include "daemon.h"
@@ -116,6 +118,14 @@ static void spawn_thread(struct globals_t* g, pthread_attr_t* attr, ssh_session 
 	conn->next        = NULL;
 	conn->event       = NULL;
 	conn->session     = session;
+	conn->socket      = dup(ssh_get_fd(session));
+	if (conn->socket < 0) {
+		my_log(LOG_ALERT, "Failed to duplicate connection socket: %s", strerror(errno));
+		ssh_disconnect(session);
+		ssh_free(session);
+		free(conn);
+		return;
+	}
 
 	conn->port        = -1;
 	conn->ipstr[0]    = '?';
@@ -142,13 +152,37 @@ static void spawn_thread(struct globals_t* g, pthread_attr_t* attr, ssh_session 
 	}
 	pthread_mutex_unlock(&g->mutex);
 
-	if (num_threads > MAX_THREADS) {
+	if (num_threads >= MAX_THREADS) {
 		my_log(LOG_ERR, "Too many connections");
 		finalize_connection(conn);
 	}
-	else if (pthread_create(&conn->thread, attr, worker, conn) != 0) {
-		my_log(LOG_CRIT, "pthread_create() failed");
-		finalize_connection(conn);
+	else {
+		sigset_t signals;
+		sigset_t previous;
+		sigemptyset(&signals);
+		sigaddset(&signals, SIGTERM);
+		sigaddset(&signals, SIGQUIT);
+		sigaddset(&signals, SIGINT);
+		int result = pthread_sigmask(SIG_BLOCK, &signals, &previous);
+		if (result != 0) {
+			my_log(LOG_CRIT, "Failed to block termination signals: %s", strerror(result));
+			finalize_connection(conn);
+			return;
+		}
+
+		conn->started = 1;
+		result = pthread_create(&conn->thread, attr, worker, conn);
+		int mask_result = pthread_sigmask(SIG_SETMASK, &previous, NULL);
+		if (result != 0) {
+			conn->started = 0;
+			my_log(LOG_CRIT, "pthread_create() failed: %s", strerror(result));
+			finalize_connection(conn);
+		}
+		if (mask_result != 0) {
+			my_log(LOG_CRIT, "Failed to restore signal mask: %s", strerror(mask_result));
+			reap_threads(g, 1);
+			exit(EXIT_FAILURE);
+		}
 	}
 }
 
@@ -157,9 +191,21 @@ static void main_loop(struct globals_t* g)
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, 65536);
-	pthread_attr_setstacksize(&attr, 65536);
+
+	struct pollfd listener = { .fd = ssh_bind_get_fd(g->sshbind), .events = POLLIN };
+	ssh_bind_set_blocking(g->sshbind, 0);
 
 	while (!g->terminate) {
+		reap_threads(g, 0);
+		int ready = poll(&listener, 1, 100);
+		if (ready < 0 && errno != EINTR) {
+			my_log(LOG_ERR, "Error polling listener: %s", strerror(errno));
+			break;
+		}
+		if (ready <= 0 || g->terminate) {
+			continue;
+		}
+
 		const long int timeout = SESSION_TIMEOUT;
 		ssh_session session    = ssh_new();
 		if (!session) {
@@ -169,8 +215,11 @@ static void main_loop(struct globals_t* g)
 
 		ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout);
 		int r = ssh_bind_accept(g->sshbind, session);
-		if (r == SSH_ERROR) {
+		if (r != SSH_OK) {
 			ssh_free(session);
+			if (r == SSH_AGAIN) {
+				continue;
+			}
 			if (g->terminate) {
 				break;
 			}
@@ -184,6 +233,7 @@ static void main_loop(struct globals_t* g)
 
 	pthread_attr_destroy(&attr);
 	my_log(LOG_DAEMON | LOG_INFO, "Shutting down...");
+	reap_threads(g, 1);
 }
 
 static void goodbye(void)
