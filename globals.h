@@ -12,7 +12,10 @@ struct connection_info_t {
 	struct connection_info_t* next;
 	ssh_session session;
 	ssh_event event;
+	socket_t socket;
 	pthread_t thread;
+	int started;
+	int finished;
 	int port;
 	int my_port;
 	char ipstr[INET6_ADDRSTRLEN];
@@ -59,5 +62,6 @@ extern struct globals_t globals;
 
 void init_globals(struct globals_t* g);
 void free_globals(struct globals_t* g);
+void reap_threads(struct globals_t* g, int wait);
 
 #endif /* GLOBALS_H_ */

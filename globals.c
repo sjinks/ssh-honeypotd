@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/socket.h>
 #include <libssh/callbacks.h>
 #include "globals.h"
 #include "log.h"
@@ -23,29 +24,47 @@ void init_globals(struct globals_t* g)
 #endif
 }
 
-static void wait_for_threads(struct globals_t* g)
+void reap_threads(struct globals_t* g, int wait)
 {
-	size_t num_threads;
-
-	do {
-		pthread_t thread = 0;
-		pthread_mutex_lock(&g->mutex);
-		{
-			num_threads = g->n_threads;
-			if (num_threads > 0) {
-				thread = g->head->thread;
+	pthread_mutex_lock(&g->mutex);
+	if (wait) {
+		for (struct connection_info_t* conn = g->head; conn; conn = conn->next) {
+			if (conn->socket >= 0) {
+				shutdown(conn->socket, SHUT_RDWR);
 			}
 		}
-		pthread_mutex_unlock(&g->mutex);
+	}
 
-		if (num_threads > 0) {
-			pthread_cancel(thread);
+	struct connection_info_t* conn = g->head;
+	while (conn) {
+		struct connection_info_t* next = conn->next;
+		if (wait || conn->finished) {
+			if (conn->prev) {
+				conn->prev->next = conn->next;
+			}
+			else {
+				g->head = conn->next;
+			}
+			if (conn->next) {
+				conn->next->prev = conn->prev;
+			}
+			else {
+				g->tail = conn->prev;
+			}
+			pthread_mutex_unlock(&g->mutex);
+			pthread_join(conn->thread, NULL);
+			free(conn);
+			pthread_mutex_lock(&g->mutex);
 		}
-	} while (num_threads > 0);
+		conn = next;
+	}
+	pthread_mutex_unlock(&g->mutex);
 }
 
 void free_globals(struct globals_t* g)
 {
+	reap_threads(g, 1);
+
 #ifndef MINIMALISTIC_BUILD
 	if (g->pid_fd >= 0) {
 		if (-1 == unlink(g->pid_file)) {
@@ -72,7 +91,6 @@ void free_globals(struct globals_t* g)
 	free(g->bind_address);
 	free(g->bind_port);
 
-	wait_for_threads(g);
 	pthread_mutex_destroy(&g->mutex);
 
 	ssh_bind_free(g->sshbind);
